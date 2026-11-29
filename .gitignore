@@ -9,3 +9,8 @@ __pycache__/
 pre-trained-model/waldo-data/
 *.csv
 *.zip
+rl_cache.json
+*.npy
+!pre-trained-model/q_table_B.npy
+*_reproduced.json
+*_reproduced.npy
