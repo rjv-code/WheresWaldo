@@ -10,12 +10,21 @@ enough there, the agent declares Waldo found at that box and the episode ends.
             -> 16 * 3^4 = 1,296 states for a 4x4 grid, small enough for a Q-table
   Actions : 0 up, 1 down, 2 left, 3 right
   Reward  : -1 per move, +10 if the declared box is really Waldo (IoU >= 0.5 with the label),
-            -5 for declaring a wrong box, -5 if it runs out of steps or cells
+            -5 for declaring a wrong box, -5 for saying "not found" when Waldo is there,
+            +10 for correctly saying "not found" on a page without Waldo
+
+Stopping and candidate checks come from candidate_logic.py (issue #8):
+  --stop-mode early       stop at the first confident region (default, matches the first results)
+  --stop-mode hybrid      stop early only when very confident, otherwise search every region
+                          and declare the best candidate, or "not found"
+  --stop-mode exhaustive  always search every region, then decide
+  --verify                also reject boxes that are too small or the wrong shape for Waldo
 
 YOLO runs only ONCE per image (cached to a JSON file), so training takes seconds.
 
 Usage (from pre-trained-model/, with the dataset unzipped into waldo-data/):
     python rl_tile_search.py --weights waldo_yolov8s_tile256.pt --data waldo-data
+    python rl_tile_search.py --stop-mode hybrid --verify --results-out rl_results_B_hybrid.json
 
 Trains on train/, evaluates on valid/ + test/, and compares the agent with:
     row-by-row scan, random order, highest-stripe-first (greedy, no RL),
@@ -29,6 +38,8 @@ import random
 
 import numpy as np
 from PIL import Image
+
+from candidate_logic import StoppingRule, SearchTracker, select_candidate
 
 IMG_EXT = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 MOVES = [(-1, 0), (1, 0), (0, -1), (0, 1)]  # up, down, left, right
@@ -119,21 +130,31 @@ def iou(a, b):
     return inter / union if union > 0 else 0.0
 
 
-def cell_arrays(e, g, ov):
-    """Per cell: confidence of its best detection, and whether that detection is really Waldo."""
+def cell_arrays(e, g, ov, verify=None):
+    """Per cell: confidence of its best verified candidate (0 if none), and whether it is really Waldo."""
+    verify = verify or {}
     rects = cell_rects(e["W"], e["H"], g, ov)
     conf = np.zeros(g * g)
     hit = np.zeros(g * g, dtype=bool)
-    for ci, (x1, y1, x2, y2) in enumerate(rects):
-        best = None
-        for d in e["dets"]:
-            cx, cy = (d[0] + d[2]) / 2, (d[1] + d[3]) / 2
-            if x1 <= cx < x2 and y1 <= cy < y2 and (best is None or d[4] > best[4]):
-                best = d
-        if best is not None:
-            conf[ci] = best[4]
-            hit[ci] = any(iou(best[:4], gt) >= 0.5 for gt in e["gts"])
+    for ci, rect in enumerate(rects):
+        cand = select_candidate(e["dets"], rect, cell=ci, **verify)
+        if cand is not None:
+            conf[ci] = cand.conf
+            hit[ci] = any(iou(cand.box, gt) >= 0.5 for gt in e["gts"])
     return conf, hit, np.array(e["stripe"], dtype=float)
+
+
+def gt_aspect_stats(entries):
+    """Height/width and size of the labeled Waldo boxes, to pick sensible --verify limits."""
+    ratios, sides = [], []
+    for e in entries:
+        if e["split"] != "train":
+            continue
+        for x1, y1, x2, y2 in e["gts"]:
+            if x2 > x1 and y2 > y1:
+                ratios.append((y2 - y1) / (x2 - x1))
+                sides.append(min(x2 - x1, y2 - y1))
+    return (min(ratios), max(ratios), min(sides)) if ratios else None
 
 
 def dihedral(arrs, g):
@@ -148,36 +169,51 @@ def dihedral(arrs, g):
             yield tuple(out)
 
 
+def outcome(declared_cell, hit, has_waldo):
+    """found / false (wrong box) / miss (said none, Waldo there) / none_ok (said none, correctly)."""
+    if declared_cell < 0:
+        return "miss" if has_waldo else "none_ok"
+    return "found" if hit[declared_cell] else "false"
+
+
+REWARD = {"found": 10.0, "false": -5.0, "miss": -5.0, "none_ok": 10.0}
+
+
 # ----------------------------------------------------------------------------- environment
 class TileSearchEnv:
-    def __init__(self, g, stop_conf, top_k, max_steps):
+    def __init__(self, g, rule, top_k, max_steps):
         self.g, self.n = g, g * g
-        self.stop_conf, self.top_k, self.max_steps = stop_conf, top_k, max_steps
+        self.rule, self.top_k, self.max_steps = rule, top_k, max_steps
         self.n_states = self.n * 81
 
-    def reset(self, conf, hit, stripe):
-        self.conf, self.hit = conf, hit
+    def reset(self, conf, hit, stripe, has_waldo=True):
+        self.conf, self.hit, self.has_waldo = conf, hit, has_waldo
         order = np.argsort(-stripe, kind="stable")
         self.high = np.zeros(self.n, dtype=bool)
         for c in order[:self.top_k]:
             self.high[c] = stripe[c] > 0
         self.checked = np.zeros(self.n, dtype=bool)
-        self.pos, self.steps, self.checks = int(order[0]), 0, 0
-        self.result = None
+        self.tracker = SearchTracker(self.rule, self.n)
+        self.pos, self.steps = int(order[0]), 0
+        self.result, self.search = None, None
         done, _ = self._check(self.pos)  # starting cell is checked for free
         return self.state(), done
+
+    @property
+    def checks(self):
+        return len(self.tracker.checked)
+
+    def _finish(self):
+        self.search = self.tracker.result()
+        self.result = outcome(self.search.cell, self.hit, self.has_waldo)
+        return True, REWARD[self.result]
 
     def _check(self, c):
         if self.checked[c]:
             return False, 0.0
         self.checked[c] = True
-        self.checks += 1
-        if self.conf[c] >= self.stop_conf:
-            self.result = "found" if self.hit[c] else "false"
-            return True, (10.0 if self.hit[c] else -5.0)
-        if self.checked.all():
-            self.result = "miss"
-            return True, -5.0
+        if self.tracker.observe(c, self.conf[c]) or self.checked.all():
+            return self._finish()
         return False, 0.0
 
     def state(self):
@@ -203,8 +239,8 @@ class TileSearchEnv:
             done, bonus = self._check(self.pos)
             reward += bonus
         if not done and self.steps >= self.max_steps:
-            self.result, done = "miss", True
-            reward -= 5.0
+            done, bonus = self._finish()  # out of steps: declare the best candidate so far, or none
+            reward += bonus
         return self.state(), reward, done
 
 
@@ -235,118 +271,129 @@ def train_q(env, variants, episodes, alpha, gamma, eps_end, seed):
 
 
 # ----------------------------------------------------------------------------- evaluation
-def run_order(order, conf, hit, stop_conf):
-    """Check cells in a fixed order; stop at the first confident one."""
-    for k, c in enumerate(order, 1):
-        if conf[c] >= stop_conf:
-            return ("found" if hit[c] else "false"), k
-    return "miss", len(order)
+def run_order(order, conf, hit, has_waldo, rule):
+    """Check regions in a fixed order using the stopping rule."""
+    tracker = SearchTracker(rule, len(conf))
+    for c in order:
+        if tracker.observe(int(c), conf[c]):
+            break
+    res = tracker.result()
+    return outcome(res.cell, hit, has_waldo), res.regions_checked
 
 
-def run_agent(env, Q, conf, hit, stripe, rng):
-    s, done = env.reset(conf, hit, stripe)
+def run_agent(env, Q, conf, hit, stripe, has_waldo, rng):
+    s, done = env.reset(conf, hit, stripe, has_waldo)
     while not done:
         s, _, done = env.step(greedy(Q[s], rng))
     return env.result, env.checks
 
 
-def summarize(name, results, n_pos):
-    """results: list of (has_waldo, outcome, cells_checked)."""
-    pos = [r for r in results if r[0]]
-    found = sum(r[1] == "found" for r in pos)
-    false = sum(r[1] == "false" for r in results)
-    avg_checks = np.mean([r[2] for r in results]) if results else 0.0
+def summarize(name, results, n_pos, n_neg):
+    """results: list of (has_waldo, outcome, regions_checked)."""
+    found = sum(r[1] == "found" for r in results if r[0])
     return {"method": name, "found": found, "n_pos": n_pos,
             "found_rate": found / n_pos if n_pos else 0.0,
-            "false_finds": false, "avg_cells_checked": float(avg_checks)}
+            "false_finds": sum(r[1] == "false" for r in results),
+            "none_ok": sum(r[1] == "none_ok" for r in results), "n_neg": n_neg,
+            "avg_cells_checked": float(np.mean([r[2] for r in results])) if results else 0.0}
 
 
-def evaluate_methods(env, Q, data, stop_conf, seed):
+def evaluate_methods(env, Q, data, rule, seed):
     rng = np.random.default_rng(seed)
     n = env.n
     n_pos = sum(has for has, *_ in data)
-    rows = {"Row-by-row scan": [], "Random order (avg of 20)": [], "Highest stripe first (no RL)": [],
+    n_neg = len(data) - n_pos
+    rows = {"Row-by-row scan": [], "Highest stripe first (no RL)": [],
             "Q-learning agent (B)": [], "Full scan, best box": []}
-    rand_found = []
+    trials = [[] for _ in range(20)]
     for has, conf, hit, stripe in data:
-        rows["Row-by-row scan"].append((has, *run_order(range(n), conf, hit, stop_conf)))
+        rows["Row-by-row scan"].append((has, *run_order(range(n), conf, hit, has, rule)))
         rows["Highest stripe first (no RL)"].append(
-            (has, *run_order(np.argsort(-stripe, kind="stable"), conf, hit, stop_conf)))
-        rows["Q-learning agent (B)"].append((has, *run_agent(env, Q, conf, hit, stripe, rng)))
-        best = int(np.argmax(conf))
-        rows["Full scan, best box"].append((has, "found" if hit[best] and conf[best] > 0 else
-                                            ("false" if conf[best] > 0 else "miss"), n))
-        trials = [run_order(rng.permutation(n), conf, hit, stop_conf) for _ in range(20)]
-        rand_found.append(trials)
-    # random order: average over the 20 shuffles
-    per_trial = [[(data[i][0], *rand_found[i][t]) for i in range(len(data))] for t in range(20)]
-    summaries = [summarize("x", tr, n_pos) for tr in per_trial]
-    out = []
-    for name, res in rows.items():
-        if name.startswith("Random"):
-            out.append({"method": name, "found": float(np.mean([s["found"] for s in summaries])),
-                        "n_pos": n_pos,
-                        "found_rate": float(np.mean([s["found_rate"] for s in summaries])),
-                        "false_finds": float(np.mean([s["false_finds"] for s in summaries])),
-                        "avg_cells_checked": float(np.mean([s["avg_cells_checked"] for s in summaries]))})
-        else:
-            out.append(summarize(name, res, n_pos))
+            (has, *run_order(np.argsort(-stripe, kind="stable"), conf, hit, has, rule)))
+        rows["Q-learning agent (B)"].append((has, *run_agent(env, Q, conf, hit, stripe, has, rng)))
+        best = int(np.argmax(conf))  # reference: check everything, take the most confident box
+        rows["Full scan, best box"].append((has, outcome(best if conf[best] > 0 else -1, hit, has), n))
+        for t in range(20):
+            trials[t].append((has, *run_order(rng.permutation(n), conf, hit, has, rule)))
+    out = [summarize(name, res, n_pos, n_neg) for name, res in rows.items()]
+    rs = [summarize("x", tr, n_pos, n_neg) for tr in trials]
+    rand = {k: float(np.mean([r[k] for r in rs])) for k in ("found", "found_rate", "false_finds", "none_ok", "avg_cells_checked")}
+    rand.update(method="Random order (avg of 20)", n_pos=n_pos, n_neg=n_neg)
+    out.insert(1, rand)
     return out
 
 
 def pick_stop_conf(train_data, n, seed):
-    """Choose the 'I found him' confidence on the TRAIN split only, using random check orders."""
+    """Choose the 'certain enough to stop' confidence on the TRAIN split only, using random orders."""
     rng = np.random.default_rng(seed)
     best_t, best_rate = 0.3, -1.0
     for t in (0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7):
+        rule = StoppingRule("early", stop_conf=t)
         found = 0
         for has, conf, hit, _ in train_data:
             for _ in range(10):
-                found += run_order(rng.permutation(n), conf, hit, t)[0] == "found"
+                found += run_order(rng.permutation(n), conf, hit, has, rule)[0] == "found"
         if found > best_rate:
             best_t, best_rate = t, found
     return best_t
 
 
+def fmt(v):
+    return f"{v:.1f}" if isinstance(v, float) and not float(v).is_integer() else str(int(v))
+
+
 def print_table(title, rows):
     print(f"\n{title}")
-    print(f"{'Method':32s} {'Found':>12s} {'False finds':>12s} {'Avg cells checked':>18s}")
+    print(f"{'Method':30s} {'Found':>14s} {'False finds':>12s} {'No-Waldo OK':>12s} {'Avg cells checked':>18s}")
     for r in rows:
-        found = f"{r['found']:.1f}" if isinstance(r["found"], float) else str(r["found"])
-        print(f"{r['method']:32s} {found + '/' + str(r['n_pos']):>8s} ({r['found_rate']:4.0%})"
-              f" {r['false_finds']:>10.1f}  {r['avg_cells_checked']:>16.2f}")
+        found = f"{fmt(r['found'])}/{r['n_pos']} ({r['found_rate']:.0%})"
+        none_ok = f"{fmt(r['none_ok'])}/{r['n_neg']}" if r["n_neg"] else "-"
+        print(f"{r['method']:30s} {found:>14s} {fmt(r['false_finds']):>12s} {none_ok:>12s} "
+              f"{r['avg_cells_checked']:>18.2f}")
 
 
 def run_experiment(entries, args):
     g, ov = args.grid, args.cell_overlap
+    verify = {}
+    if args.verify:
+        stats = gt_aspect_stats(entries)
+        if stats:
+            print(f"Labeled Waldo boxes (train): height/width {stats[0]:.2f} to {stats[1]:.2f}, "
+                  f"shortest side {stats[2]:.0f} px")
+        verify = {"min_side": args.min_side, "aspect_range": (args.aspect_min, args.aspect_max)}
+        print(f"Verifying candidates: shortest side >= {args.min_side} px, "
+              f"height/width {args.aspect_min} to {args.aspect_max}")
+
     prep = {"train": [], "eval": []}
     for e in entries:
-        conf, hit, stripe = cell_arrays(e, g, ov)
+        conf, hit, stripe = cell_arrays(e, g, ov, verify)
         prep["train" if e["split"] == "train" else "eval"].append((bool(e["gts"]), conf, hit, stripe))
     if not prep["train"] or not prep["eval"]:
         raise SystemExit("Need images in train/ and in valid/ or test/.")
 
     stop_conf = args.stop_conf if args.stop_conf is not None else pick_stop_conf(prep["train"], g * g, args.seed)
-    print(f"\nStop confidence: {stop_conf}  | grid {g}x{g}  | train {len(prep['train'])} images, "
-          f"eval {len(prep['eval'])} images")
+    rule = StoppingRule(args.stop_mode, stop_conf=stop_conf, min_conf=min(args.min_conf, stop_conf))
+    print(f"\nStopping rule: {rule.mode} | stop early at conf >= {rule.stop_conf}"
+          + (f" | declare best at end if conf >= {rule.min_conf}" if rule.mode != "early" else "")
+          + f" | grid {g}x{g} | train {len(prep['train'])} images, eval {len(prep['eval'])} images")
     reachable = sum(hit.any() for has, _, hit, _ in prep["eval"] if has)
     print(f"Eval images where YOLO has Waldo in some cell (best any method can do): "
           f"{reachable}/{sum(h for h, *_ in prep['eval'])}")
 
-    env = TileSearchEnv(g, stop_conf, args.top_k, args.max_steps)
-    variants = [v for _, conf, hit, stripe in prep["train"] for v in dihedral((conf, hit, stripe), g)]
+    env = TileSearchEnv(g, rule, args.top_k, args.max_steps)
+    variants = [(*v, has) for has, conf, hit, stripe in prep["train"] for v in dihedral((conf, hit, stripe), g)]
     print(f"Training Q-learning on {len(variants)} grid variants (8 flips/rotations per image)...")
     Q = train_q(env, variants, args.episodes, args.alpha, args.gamma, args.eps_end, args.seed)
     np.save(args.q_out, Q)
     visited = int((np.abs(Q).sum(axis=1) > 0).sum())
     print(f"Q-table: {visited}/{env.n_states} states visited, saved to {args.q_out}")
 
-    train_rows = evaluate_methods(env, Q, prep["train"], stop_conf, args.seed)
-    eval_rows = evaluate_methods(env, Q, prep["eval"], stop_conf, args.seed)
+    train_rows = evaluate_methods(env, Q, prep["train"], rule, args.seed)
+    eval_rows = evaluate_methods(env, Q, prep["eval"], rule, args.seed)
     print_table("TRAIN split (sanity check, agent has seen these):", train_rows)
     print_table("VALID + TEST (unseen by the agent) - report these:", eval_rows)
     with open(args.results_out, "w") as f:
-        json.dump({"stop_conf": stop_conf, "args": vars(args), "train": train_rows, "eval": eval_rows}, f, indent=2)
+        json.dump({"stop_rule": vars(rule), "args": vars(args), "train": train_rows, "eval": eval_rows}, f, indent=2)
     print(f"\nResults saved to {args.results_out}")
     return eval_rows
 
@@ -359,7 +406,17 @@ def main():
     ap.add_argument("--cell-overlap", type=float, default=0.25)
     ap.add_argument("--tile", type=int, default=256, help="YOLO tile size (match the weights)")
     ap.add_argument("--top-k", type=int, default=3, help="how many stripiest cells count as 'high' hints")
-    ap.add_argument("--stop-conf", type=float, default=None, help="default: chosen automatically on train")
+    ap.add_argument("--stop-mode", choices=["early", "hybrid", "exhaustive"], default="early",
+                    help="early: stop at first confident region; hybrid: stop early only when very "
+                         "confident, else search all regions; exhaustive: always search all regions")
+    ap.add_argument("--stop-conf", type=float, default=None,
+                    help="confidence to stop early (default: chosen automatically on train)")
+    ap.add_argument("--min-conf", type=float, default=0.25,
+                    help="hybrid/exhaustive: lowest confidence that can be declared after searching")
+    ap.add_argument("--verify", action="store_true", help="reject candidates with implausible size or shape")
+    ap.add_argument("--min-side", type=float, default=8.0, help="--verify: shortest box side in pixels")
+    ap.add_argument("--aspect-min", type=float, default=0.5, help="--verify: lowest height/width")
+    ap.add_argument("--aspect-max", type=float, default=5.0, help="--verify: highest height/width")
     ap.add_argument("--episodes", type=int, default=30000)
     ap.add_argument("--alpha", type=float, default=0.1)
     ap.add_argument("--gamma", type=float, default=0.95)
@@ -370,8 +427,6 @@ def main():
     ap.add_argument("--q-out", default="q_table_B.npy")
     ap.add_argument("--results-out", default="rl_results_B.json")
     args = ap.parse_args()
-    if args.grid != 4:
-        print("Note: the state size assumes 4 neighbours, so any grid works, but 4x4 keeps the table small.")
     random.seed(args.seed)
     run_experiment(build_cache(args), args)
 
