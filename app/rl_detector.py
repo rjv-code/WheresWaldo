@@ -5,6 +5,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+import sys
+
 from app.detector import get_model
 
 
@@ -32,17 +34,27 @@ def load_agent_modules():
     """
 
     modules = []
+    model_path = str(MODEL_DIR)
 
-    for name in ("rl_tile_search", "evaluate"):
-        path = MODEL_DIR / f"{name}.py"
-        spec = importlib.util.spec_from_file_location(name, path)
+    added_path = model_path not in sys.path
 
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Unable to load {path}")
+    if added_path:
+        sys.path.insert(0, model_path)
 
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        modules.append(module)
+    try:
+        for name in ("rl_tile_search", "evaluate"):
+            path = MODEL_DIR / f"{name}.py"
+            spec = importlib.util.spec_from_file_location(name, path)
+
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Unable to load {path}")
+
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            modules.append(module)
+    finally:
+        if added_path:
+            sys.path.remove(model_path)
 
     return tuple(modules)
 
@@ -66,33 +78,54 @@ def load_q_table():
     return q_table
 
 
-def select_candidate(detections, stripe, width, height, q_table, agent):
+def select_candidate(detections, stripe, width, height, q_table, agent, stop_mode="early", verify=False):
     """
     Returns the trained Q-learning policy without ground-truth labels
     Input/Pre-Condition: YOLO detections, stripe scores, image size, trained Q-table,
-                         and Agent B module
-    Output/Post-Condition: Returns a candidate and grid cells examined
+                         Agent B module, and stopping settings
+    Output/Post-Condition: Returns a candidate and regions examined
     """
 
     rects = agent.cell_rects(width, height, GRID_SIZE, CELL_OVERLAP)
+
+    # use the candidate verification logic from Agent B
+    verify_options = {}
+
+    if verify:
+        verify_options = {
+            "min_side": 8.0,
+            "aspect_range": (0.5, 5.0)
+        }
 
     # select the highest-confidence box where the center is in each cell
     best_boxes = [None] * (GRID_SIZE * GRID_SIZE)
     confidence = np.zeros(GRID_SIZE * GRID_SIZE)
 
-    for cell, (x1, y1, x2, y2) in enumerate(rects):
-        for detection in detections:
-            cx = (detection[0] + detection[2]) / 2
-            cy = (detection[1] + detection[3]) / 2
+    for cell, rect in enumerate(rects):
+        candidate = agent.select_candidate(
+            detections,
+            rect,
+            cell=cell,
+            **verify_options
+        )
 
-            if x1 <= cx < x2 and y1 <= cy < y2:
-                if detection[4] > confidence[cell]:
-                    confidence[cell] = detection[4]
-                    best_boxes[cell] = detection
+        if candidate is not None:
+            best_boxes[cell] = candidate
+            confidence[cell] = candidate.conf
 
+    # Use the shared stopping rules and search tracker.
+    rule = agent.StoppingRule(
+        mode=stop_mode,
+        stop_conf=STOP_CONF,
+        min_conf=0.25
+    )
 
-    # start at the stripiest cell
+    tracker = agent.SearchTracker(rule, GRID_SIZE * GRID_SIZE)
+
+    # Start at the cell with the highest stripe score.
+    stripe = np.asarray(stripe, dtype=float)
     order = np.argsort(-stripe, kind="stable")
+
     high = np.zeros(GRID_SIZE * GRID_SIZE, dtype=bool)
 
     for cell in order[:TOP_K]:
@@ -101,37 +134,23 @@ def select_candidate(detections, stripe, width, height, q_table, agent):
     checked = np.zeros(GRID_SIZE * GRID_SIZE, dtype=bool)
     position = int(order[0])
     steps = 0
-    checks = 0
 
-    # fixed seed to keep web requests reproducible
     rng = np.random.default_rng(RANDOM_SEED)
 
     while True:
         if not checked[position]:
             checked[position] = True
-            checks += 1
 
-            if confidence[position] >= STOP_CONF:
-                box = best_boxes[position]
+            # observe cell using shared stopping logic
+            should_stop = tracker.observe(position, confidence[position])
 
-                return {
-                    "detection": {
-                        "x1": float(box[0]),
-                        "y1": float(box[1]),
-                        "x2": float(box[2]),
-                        "y2": float(box[3]),
-                        "confidence": float(box[4])
-                    },
-                    "regions_examined": checks
-                }
-
-            if checked.all():
+            if should_stop or tracker.all_searched:
                 break
 
         if steps >= MAX_STEPS:
             break
 
-        # current cell + four neighboring hints encoded in base 3
+        # encode the current cell and neighboring hints
         row, col = divmod(position, GRID_SIZE)
         code = 0
 
@@ -148,7 +167,6 @@ def select_candidate(detections, stripe, width, height, q_table, agent):
         state = position * 81 + code
         action = agent.greedy(q_table[state], rng)
 
-        # move if within bounds
         dr, dc = agent.MOVES[action]
         nr, nc = row + dr, col + dc
         steps += 1
@@ -156,9 +174,27 @@ def select_candidate(detections, stripe, width, height, q_table, agent):
         if 0 <= nr < GRID_SIZE and 0 <= nc < GRID_SIZE:
             position = nr * GRID_SIZE + nc
 
+    search_result = tracker.result()
+
+    # no candidate met stopping rule
+    if search_result.cell < 0:
+        return {
+            "detection": None,
+            "regions_examined": search_result.regions_checked
+        }
+
+    candidate = best_boxes[search_result.cell]
+    x1, y1, x2, y2 = candidate.box
+
     return {
-        "detection": None,
-        "regions_examined": checks
+        "detection": {
+            "x1": float(x1),
+            "y1": float(y1),
+            "x2": float(x2),
+            "y2": float(y2),
+            "confidence": float(candidate.conf)
+        },
+        "regions_examined": search_result.regions_checked
     }
 
 
@@ -187,7 +223,7 @@ def detect_waldo_rl(image):
 
     stripe = np.array(agent.stripe_scores(picture, rects), dtype=float)
 
-    result = select_candidate(detections, stripe, width, height, q_table, agent)
+    result = select_candidate(detections, stripe, width, height, q_table, agent, stop_mode="early", verify=False)
 
     # YOLO scans the whole image before RL policy runs
     stride = int(TILE_SIZE * (1- TILE_OVERLAP))

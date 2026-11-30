@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from app.rl_detector import select_candidate
+from app.rl_detector import load_agent_modules, select_candidate
 
 
 @pytest.fixture
@@ -29,7 +29,9 @@ def fake_agent():
 
         return rects
 
-    return SimpleNamespace(cell_rects=cell_rects, MOVES=[(-1, 0), (1, 0), (0, -1), (0, 1)], greedy=lambda row, rng: int(np.argmax(row)))
+    real_agent, _ = load_agent_modules()
+
+    return SimpleNamespace(cell_rects=cell_rects, MOVES=[(-1, 0), (1, 0), (0, -1), (0, 1)], greedy=lambda row, rng: int(np.argmax(row)), StoppingRule=real_agent.StoppingRule, SearchTracker=real_agent.SearchTracker, select_candidate=real_agent.select_candidate)
 
 
 @pytest.fixture
@@ -118,3 +120,31 @@ def test_agent_stops_after_maximum_steps(fake_agent, q_table, stripe_scores):
     assert result["detection"] is None
     assert result["regions_examined"] == 1
     assert moves == 20
+
+
+
+def test_agent_hybrid_returns_best_candidate(fake_agent, q_table, stripe_scores):
+    """
+    Checks hybrid stopping with a lower-confidence candidate
+    Input/Pre-Condition: Candidate confidence between 25% and 70%
+    Output/Post-Condition: Returns the best candidate after searching
+    """
+    
+    # keep attempting to move upwards from cell 0
+    q_table[20, 0] = 1.0
+
+    detection = [40, 40, 60, 60, 0.40]
+
+    result = select_candidate(
+        [detection],
+        stripe_scores,
+        400,
+        400,
+        q_table,
+        fake_agent,
+        stop_mode="hybrid"
+    )
+
+    assert result["detection"] is not None
+    assert result["detection"]["confidence"] == 0.40
+    assert result["regions_examined"] == 1
