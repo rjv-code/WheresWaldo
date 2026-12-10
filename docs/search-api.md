@@ -14,10 +14,10 @@ The endpoint accepts image uploads using `multipart/form-data`.
 
 The default search method is `q_learning_b`.
 
-- **Supported formats:** JPG, JPEG, PNG, & WEBP
+- **Supported formats:** JPG, JPEG, PNG, & WebP
 - **Max image size:** 10 MB
 - **Image validation:** Pillow
-- **Response Format:** JSON
+- **Response format:** JSON
 
 ## Example Request
 Start the Flask app and run the following command from the project directory:
@@ -28,7 +28,7 @@ curl.exe -F "image=@pre-trained-model/19_waldo_found.jpg" -F "method=q_learning_
 
 To use the original YOLOv8 detector, change `method=q_learning_b` to `method=yolo`.
 
-Replace the examine image path with the path to an existing image on your computer.
+Replace the example image path with the path to an existing image on your computer.
 
 ## Example Response
 ```json
@@ -43,7 +43,7 @@ Replace the examine image path with the path to an existing image on your comput
             "x1": 180.0,
             "x1": 418.0,
             "x1": 254.0,
-            "confidence": 0.796,
+            "confidence": 0.796
         }
     ],
     "regions_examined": 2,
@@ -86,6 +86,6 @@ The function receives a validated image and selects the requested detection meth
 - **YOLOv8 baseline:** Calls the original tiled YOLOv8 detector
 - **Q-learning Agent B:** Uses YOLOv8 detections and the trained Q-table to search a 4x4 grid
 
-Both methods returned structured detection results that the Flask app sends to the web interface.
+Both methods return structured detection results that the Flask app sends to the web interface.
 
 Automated tests for the search controller and API are available in `tests/test_search_controller.py` and `tests/test_routes.py`.

@@ -26,5 +26,7 @@ The policy is trained separately. Searching an uploaded image does not change th
 | `app/static/js/main.js` | Chat interface and image annotations |
 | `pre-trained-model/rl_tile_search.py` | Q-learning training and experiments |
 | `pre-trained-model/q_table_B.npy` | Saved Agent B policy |
+| `pre-trained-model/candidate_logic.py` | Verifies detection candidates and controls when searching stops |
+| `pre-trained-model/evaluate.py` | Evaluates the pretrained YOLOv8 detector |
 
 For request and response details, see [Search API](search-api.md).
