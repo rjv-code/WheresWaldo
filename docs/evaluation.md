@@ -43,9 +43,20 @@ We compared six search methods using 15 validation and test images containing Wa
 
 The 30,000-episode Agent B policy checked fewer grid cells than the baseline methods but found Waldo less often.
 
-These results show a trade-off between detection accuracy and the number of grid cells examined. They do not establish faster overall inference because YOLOv8 processes the iamge before the Q-learning agent selects regions.
+These results show a trade-off between detection accuracy and the number of grid cells examined. They do not establish faster overall inference because YOLOv8 processes the image before the Q-learning agent selects regions.
 
 The evaluation also has limitations. Only 15 images containing Waldo were evaluated, and the pretrained detector may have encountered some of theimages during its original training.
+
+## Hybrid stopping experiment
+We also tested Agent B using hybrid stopping and candidate verification.
+|---|---|---|
+| Configuration | Waldo found | Average cells examined |
+| Agent B, early stopping (30,000 episodes) | 9/15 (60%)| 5.13 |
+| Agent B, hybrid stopping with verification | 11/15 (73%) | 7.69 |
+
+Hybrid stopping allows the agent to retain lower-confidence candidates and return the best acceptable result when the search ends.
+
+The hybrid experiment used a 40-step limit, compared with 20 steps for the original early-stopping implementation. These results are therefore not a controlled comparison of stopping rules alone.
 
 ## Evaluation files
 | File | Purpose |
@@ -54,7 +65,21 @@ The evaluation also has limitations. Only 15 images containing Waldo were evalua
 | `evaluation/runner.py` | Evaluates predictions and records search times |
 | `evaluation/report.py` | Summarizes results and displays them in the console |
 | `pre-trained-model/rl_tile_search.py` | Trains and evaluates the Q-learning search policy |
-| `pre-trained-mode/rl_results_B.json` | Stores the 30,000-episode Agent B results, where available |
+| `pre-trained-model/rl_results_B.json` | Stores the 30,000-episode Agent B results, where available |
+
+## Reproduce the results
+Follow the training and evaluation commands in the README.
+
+The training script saves the Q-table and results JSON file to the paths specified by `--q-out` and `--results-out`.
+
+The detector evaluation script saves a CSV file to the path specified by `--csv`.
+
+Saved experiment results include:
+- `pre-trained-model/rl_results_B.json` - Original Agent B experiment
+- `pre-trained-model/rl_results_B_long.json` - Longer training experiment
+- `pre-trained-model/rl_results_B_hybrid.json` - Hybrid stopping experiment
+
+The small evaluation dataset limits how confidently we can generalize these results to other Where's Waldo illustrations.
 
 ## Current progress
 The evaluation framework, Q-learning training, and search-method comparisons have been implemented.
