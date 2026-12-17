@@ -219,16 +219,31 @@ document.addEventListener("DOMContentLoaded", () => {
 
             const lineWidth = Math.max(5, Math.round(Math.min(canvas.width, canvas.height) / 200));
 
-            ctx.strokeStyle = "#F2B600";
-            ctx.lineWidth = lineWidth;
+            // High-contrast bounding box around the actual detection
+            ctx.strokeStyle = "#111827";
+            ctx.lineWidth = lineWidth + 12;
+            ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
 
-            // Draw the outline inside the predicted bounding box
-            ctx.strokeRect(
-                x1 + lineWidth / 2,
-                y1 + lineWidth / 2,
-                Math.max(0, x2 - x1 - lineWidth),
-                Math.max(0, y2 - y1 - lineWidth)
-            );
+            ctx.strokeStyle = "#FF00FF";
+            ctx.lineWidth = lineWidth + 4;
+            ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+            // Visible center marker for small detections
+            const centerX = (x1 + x2) / 2;
+            const centerY = (y1 + y2) / 2;
+            const radius = Math.max(40, Math.min(canvas.width, canvas.height) / 35);
+
+            ctx.beginPath();
+            ctx.arc(centerX, centerY, radius, 0, Math.PI * 2);
+            ctx.strokeStyle = "#111827";
+            ctx.lineWidth = lineWidth + 12;
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(centerX, centerY, radius, 0, Math.PI * 2);
+            ctx.strokeStyle = "#00FFFF";
+            ctx.lineWidth = lineWidth + 4;
+            ctx.stroke();
 
             // Create an annotated image without modifying the original
             canvas.toBlob((blob) => {
@@ -246,6 +261,9 @@ document.addEventListener("DOMContentLoaded", () => {
                 }, { once: true });
 
                 message.appendChild(annotatedImage);
+
+                // Add correction button
+                addCorrectionButton(annotatedImage, detection, `image-${Date.now()}`, canvas.width, canvas.height);
                 messages.scrollTop = messages.scrollHeight;
 
             }, "image/png");
@@ -403,5 +421,264 @@ document.addEventListener("DOMContentLoaded", () => {
         messageInput.value = "";
         clearSelectedImage();
         messageInput.focus();
-    });
+});
+    // =========================================================================
+    // Correction UI - Allow users to correct Waldo detection locations
+    // =========================================================================
+
+    let currentSearchResult = null;
+    let currentImageDimensions = null;
+
+    // Store search result for later correction
+    window.storeSearchResultForCorrection = (result, imageDimensions) => {
+        currentSearchResult = result;
+        currentImageDimensions = imageDimensions;
+    };
+
+    // Add correction button to annotated images
+    function addCorrectionButton(annotatedImage, detection, imageId, imageWidth, imageHeight) {
+        const button = document.createElement("button");
+        button.textContent = "✏️ Correct Location";
+        button.className = "correction-btn";
+        button.style.position = "absolute";
+        button.style.top = "10px";
+        button.style.right = "10px";
+        button.style.zIndex = "1000";
+        button.style.padding = "8px 12px";
+        button.style.border = "none";
+        button.style.borderRadius = "4px";
+        button.style.cursor = "pointer";
+        button.style.fontSize = "14px";
+        button.style.backgroundColor = "var(--accent)";
+        button.style.color = "white";
+
+        button.addEventListener("click", () => {
+            showCorrectionModal(annotatedImage, detection, imageId, imageWidth, imageHeight);
+        });
+
+        annotatedImage.parentElement.style.position = "relative";
+        annotatedImage.parentElement.appendChild(button);
+    }
+
+    // Show correction modal with grid overlay
+    function showCorrectionModal(image, detection, imageId, imageWidth, imageHeight) {
+        const modal = document.createElement("div");
+        modal.className = "correction-modal";
+        modal.style.position = "fixed";
+        modal.style.top = "0";
+        modal.style.left = "0";
+        modal.style.width = "100%";
+        modal.style.height = "100%";
+        modal.style.backgroundColor = "rgba(0, 0, 0, 0.8)";
+        modal.style.zIndex = "2000";
+        modal.style.display = "flex";
+        modal.style.alignItems = "center";
+        modal.style.justifyContent = "center";
+
+        const modalContent = document.createElement("div");
+        modalContent.className = "correction-modal-content";
+        modalContent.style.backgroundColor = "var(--surface)";
+        modalContent.style.padding = "20px";
+        modalContent.style.borderRadius = "8px";
+        modalContent.style.maxWidth = "90%";
+        modalContent.style.maxHeight = "90%";
+        modalContent.style.overflow = "auto";
+        modalContent.style.position = "relative";
+
+        const title = document.createElement("h3");
+        title.textContent = "Correct Waldo Location";
+        title.style.marginTop = "0";
+        title.style.marginBottom = "15px";
+
+        // Create canvas with grid overlay
+        const canvas = document.createElement("canvas");
+        canvas.width = imageWidth;
+        canvas.height = imageHeight;
+        const ctx = canvas.getContext("2d");
+
+        // Draw original image
+        const img = new Image();
+        img.onload = () => {
+            ctx.drawImage(img, 0, 0);
+
+            // Draw grid overlay (4x4 grid)
+            const cellWidth = imageWidth / 4;
+            const cellHeight = imageHeight / 4;
+
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.5)";
+            ctx.lineWidth = 2;
+
+            // Draw grid lines
+            for (let i = 0; i <= 4; i++) {
+                // Vertical lines
+                ctx.beginPath();
+                ctx.moveTo(i * cellWidth, 0);
+                ctx.lineTo(i * cellWidth, imageHeight);
+                ctx.stroke();
+
+                // Horizontal lines
+                ctx.beginPath();
+                ctx.moveTo(0, i * cellHeight);
+                ctx.lineTo(imageWidth, i * cellHeight);
+                ctx.stroke();
+            }
+
+            // Draw original detection box
+            ctx.strokeStyle = "#FF00FF";
+            ctx.lineWidth = 4;
+            ctx.strokeRect(
+                detection.x1,
+                detection.y1,
+                detection.x2 - detection.x1,
+                detection.y2 - detection.y1
+            );
+
+            // Draw cell labels
+            ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+            ctx.font = "16px Arial";
+            for (let row = 0; row < 4; row++) {
+                for (let col = 0; col < 4; col++) {
+                    const cellIndex = row * 4 + col;
+                    ctx.fillText(
+                        `C${cellIndex}`,
+                        col * cellWidth + 5,
+                        row * cellHeight + 20
+                    );
+                }
+            }
+        };
+
+        img.src = image.src;
+
+        // Add click handler to select grid cell
+        canvas.addEventListener("click", (event) => {
+            const rect = canvas.getBoundingClientRect();
+            const scaleX = canvas.width / rect.width;
+            const scaleY = canvas.height / rect.height;
+
+            const clickX = (event.clientX - rect.left) * scaleX;
+            const clickY = (event.clientY - rect.top) * scaleY;
+
+            // Calculate which cell was clicked
+            const cellWidth = imageWidth / 4;
+            const cellHeight = imageHeight / 4;
+            const clickedCell = Math.floor(clickY / cellHeight) * 4 + Math.floor(clickX / cellWidth);
+
+            // Calculate new bounding box around the clicked cell center
+            const cellCenterX = (Math.floor(clickX / cellWidth) + 0.5) * cellWidth;
+            const cellCenterY = (Math.floor(clickY / cellHeight) + 0.5) * cellHeight;
+            const boxSize = Math.min(cellWidth, cellHeight) * 0.6;
+
+            const newBox = {
+                x1: cellCenterX - boxSize / 2,
+                y1: cellCenterY - boxSize / 2,
+                x2: cellCenterX + boxSize / 2,
+                y2: cellCenterY + boxSize / 2
+            };
+
+            submitCorrection(imageId, detection, newBox, clickedCell);
+        });
+
+        const instructions = document.createElement("p");
+        instructions.textContent = "Click on the grid cell where Waldo should be located. The grid shows cell numbers (C0-C15).";
+        instructions.style.marginBottom = "15px";
+        instructions.style.color = "var(--muted)";
+
+        const closeModalBtn = document.createElement("button");
+        closeModalBtn.textContent = "Cancel";
+        closeModalBtn.className = "correction-cancel-btn";
+        closeModalBtn.style.marginTop = "15px";
+        closeModalBtn.style.padding = "10px 20px";
+        closeModalBtn.style.border = "none";
+        closeModalBtn.style.borderRadius = "4px";
+        closeModalBtn.style.cursor = "pointer";
+        closeModalBtn.style.backgroundColor = "var(--surface-hover)";
+        closeModalBtn.style.color = "var(--text)";
+
+        closeModalBtn.addEventListener("click", () => {
+            modal.remove();
+        });
+
+        modalContent.appendChild(title);
+        modalContent.appendChild(instructions);
+        modalContent.appendChild(canvas);
+        modalContent.appendChild(closeModalBtn);
+        modal.appendChild(modalContent);
+        document.body.appendChild(modal);
+    }
+
+    // Submit correction to server
+    async function submitCorrection(imageId, originalDetection, correctedBox, gridCell) {
+        try {
+            const response = await fetch("/api/feedback", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                    image_id: imageId,
+                    original_detection: originalDetection,
+                    corrected_detection: correctedBox,
+                    grid_cell: gridCell,
+                    search_method: currentSearchResult?.search_method || "q_learning_b"
+                })
+            });
+
+            const result = await response.json();
+
+            if (result.success) {
+                // Show success message
+                const message = document.createElement("div");
+                message.textContent = "✓ Correction saved! Thank you for your feedback.";
+                message.style.position = "fixed";
+                message.style.top = "20px";
+                message.style.right = "20px";
+                message.style.backgroundColor = "#34C759";
+                message.style.color = "white";
+                message.style.padding = "15px 25px";
+                message.style.borderRadius = "4px";
+                message.style.zIndex = "3000";
+                message.style.animation = "fadeInOut 3s forwards";
+
+                document.body.appendChild(message);
+
+                setTimeout(() => message.remove(), 3000);
+
+                // Remove modal
+                document.querySelector(".correction-modal")?.remove();
+            } else {
+                throw new Error(result.message || "Failed to save correction");
+            }
+        } catch (error) {
+            console.error("Feedback submission failed:", error);
+
+            // Show error message
+            const message = document.createElement("div");
+            message.textContent = `✗ Error: ${error.message}`;
+            message.style.position = "fixed";
+            message.style.top = "20px";
+            message.style.right = "20px";
+            message.style.backgroundColor = "#FF3B30";
+            message.style.color = "white";
+            message.style.padding = "15px 25px";
+            message.style.borderRadius = "4px";
+            message.style.zIndex = "3000";
+
+            document.body.appendChild(message);
+
+            setTimeout(() => message.remove(), 3000);
+        }
+    }
+
+    // Add CSS animation for success message
+    const style = document.createElement("style");
+    style.textContent = `
+        @keyframes fadeInOut {
+            0% { opacity: 0; transform: translateY(-20px); }
+            10% { opacity: 1; transform: translateY(0); }
+            90% { opacity: 1; transform: translateY(0); }
+            100% { opacity: 0; transform: translateY(-20px); }
+        }
+    `;
+    document.head.appendChild(style);
 });
